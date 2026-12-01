@@ -293,7 +293,7 @@ def init():
     for c_, t_ in (("status", "text"), ("review", "text")):
         if c_ not in cols("docs"):
             ex(f"alter table docs add column {c_} {t_}")
-    for c_, t_ in (("deleted", "integer default 0"), ("deleted_at", "text"), ("deleted_by", "integer"), ("trash", "text"), ("ver", "integer default 1"), ("updated_by", "integer"), ("vnote", "text"), ("appr_note", "text"), ("appr_by", "integer"), ("appr_at", "text"), ("sha", "text"), ("vlabel", "text")):
+    for c_, t_ in (("deleted", "integer default 0"), ("deleted_at", "text"), ("deleted_by", "integer"), ("trash", "text"), ("ver", "integer default 1"), ("updated_by", "integer"), ("vnote", "text"), ("appr_note", "text"), ("appr_by", "integer"), ("appr_at", "text"), ("sha", "text"), ("vlabel", "text"), ("sp_state", "text"), ("sp_url", "text")):
         if c_ not in cols("docs"):
             ex(f"alter table docs add column {c_} {t_}")
     ex("""create table if not exists versions(id integer primary key, doc_id integer, ver integer, stored text, filename text, size integer, uploader_id integer, created text, note text)""")
@@ -1125,7 +1125,7 @@ def add_stream(cat, filename, fileobj, uid, title=None, mode=None, maxbytes=0, n
     did = ex("insert into docs(title,category_id,filename,stored,size,uploader_id,created,pos,deleted,sha) values(?,?,?,?,?,?,?,?,?,?)",
              (dest.stem, cat, dest.name, str(dest.relative_to(FILES)), n, uid, now(), pos, PENDING if pending else 0, hasher.hexdigest()))[0]
     if not pending:                                  # a document that waits for approval is NOT sent to SharePoint yet
-        push_to_sharepoint(dest, catpath(cat))
+        push_to_sharepoint(dest, catpath(cat), did)
     return did, "added"
 
 
@@ -1143,7 +1143,7 @@ def doc_dict(r, uid, admin):
             "cat_id": r["category_id"], "cat": r["cat"] or "", "status": r["status"] or "", "review": r["review"] or "", "tags": r["tags"] or "", "descr": r["descr"] or "",
             "ver": r["ver"] or 1, "fav": bool(r["fav"]), "who": r["who"] or "", "uploader_id": r["uploader_id"], "created": r["created"] or "", "deleted_at": r["deleted_at"] or "",
             "pos": r["pos"], "can_edit": bool(admin or r["uploader_id"] == uid),
-            "appr": {2: "pending", 3: "rejected"}.get(r["deleted"] or 0, ""), "appr_note": r["appr_note"] or "", "vlabel": r["vlabel"] or ""}
+            "appr": {2: "pending", 3: "rejected"}.get(r["deleted"] or 0, ""), "appr_note": r["appr_note"] or "", "vlabel": r["vlabel"] or "", "sp_state": r["sp_state"] or ""}
 
 
 def user_dict(u):
@@ -1165,7 +1165,7 @@ def approve_docs(ids, uid):
             ex("update docs set deleted=0, appr_by=?, appr_at=?, appr_note=NULL where id=?", (uid, now(), i))
             d = get_doc(i)
             if d:                                    # approved -> now send the copy to SharePoint
-                push_to_sharepoint(FILES / d["stored"], Path(d["stored"]).parent.as_posix())
+                push_to_sharepoint(FILES / d["stored"], Path(d["stored"]).parent.as_posix(), i)
             n += 1
     return n
 
@@ -1183,7 +1183,13 @@ def reject_docs(ids, uid, reason=""):
 _SP_LOCK = threading.Lock()
 
 
-def push_to_sharepoint(path, folder):
+def sp_mark(doc_id, state, url=None):
+    """remember what happened to the SharePoint copy of a document: ok | failed | toolarge  (+ its link when the flow gives one)"""
+    if doc_id:
+        ex("update docs set sp_state=?, sp_url=? where id=?", (state, url, doc_id))
+
+
+def push_to_sharepoint(path, folder, doc_id=None):
     """Send a copy of a document to SharePoint in the background. One file at a time (big files use a lot of memory).
     A SharePoint problem is written to the Activity log and never breaks the upload or the approval."""
     sp_folder = str(folder).replace("\\", "/")
@@ -1195,10 +1201,17 @@ def push_to_sharepoint(path, folder):
             except ImportError:
                 return                                  # desktop program: no SharePoint
             try:
-                tdms_web.upload_to_sharepoint(Path(path), sp_folder)
+                limit = tdms_web.sp_limit_bytes()
+                if limit and Path(path).stat().st_size > limit:
+                    sp_mark(doc_id, "toolarge")
+                    log("system", "SharePoint copy skipped (file too big)", f"{Path(path).name}: {Path(path).stat().st_size // 1048576} MB, limit {limit // 1048576} MB"[:300], ref=doc_id)
+                    return
+                res = tdms_web.upload_to_sharepoint(Path(path), sp_folder)
+                sp_mark(doc_id, "ok", tdms_web.sp_link_from(res))
             except Exception as e:
                 print("SharePoint upload failed:", e)
-                log("system", "SharePoint upload failed", f"{Path(path).name}: {e}"[:300])
+                sp_mark(doc_id, "failed")
+                log("system", "SharePoint upload failed", f"{Path(path).name}: {e}"[:300], ref=doc_id)
     threading.Thread(target=work, daemon=True).start()
 
 

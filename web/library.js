@@ -137,6 +137,16 @@ async function moveByDrop(ids, cat) {
     toast(`${r.done} document(s) moved to "${name}"` + (r.skipped ? `  -  ${r.skipped} skipped (you can only move documents you added)` : ""), r.done ? "ok" : "");
   } catch (e) { toastErr(e); }
 }
+/* open the file in another browser tab: the SharePoint copy (Word / Excel / PowerPoint open online), else straight from this server */
+function openFile(d) {
+  const win = u => { const w = window.open(u, "_blank"); if (w) w.opener = null; else toast("Your browser blocked the new tab. Please allow pop-ups for this site.", "err"); };
+  if (d.source_url && /^https?:\/\//i.test(d.source_url)) return win(d.source_url);
+  if (d.inline_ok) return win(`/files/${d.id}/inline`);
+  if (S.exactOk && [".docx", ".xlsx", ".xlsm", ".pptx"].includes(d.ext)) return win(`/files/${d.id}/exact.pdf`);
+  toast("This file has no online copy yet, so it is downloaded instead.");
+  download(`/files/${d.id}/download`);
+}
+const openFileTip = d => d.source_url ? "Open the SharePoint copy in a new browser tab" : d.inline_ok ? "Open in a new browser tab" : "Open in a new tab (downloaded if the browser cannot show it)";
 async function copyLink(id) {
   const url = location.origin + "/#/doc/" + id;
   try { await navigator.clipboard.writeText(url); toast("Link copied. People who are signed in can open it.", "ok"); }
@@ -248,9 +258,10 @@ function viewMenuItems() {
 }
 function moreItems() {
   const any = S.sel.size > 0, one = S.sel.size === 1;
-  if (isViewer()) return [{ label: "Copy link", dis: !one, fn: () => copyLink(selIds()[0]) }, { label: "Download", dis: !any, fn: downloadSel }, { label: "Save selected as ZIP", dis: !any, fn: zipSel }, { label: "Export this list (CSV)", fn: exportList }, { sep: 1 }, { label: "Select all   (Ctrl+A)", fn: selectAll }];
+  const openF = on("ui_openfile") ? [{ label: "Open file in a new tab", dis: !one, fn: () => openFile(selDocs()[0]) }] : [];
+  if (isViewer()) return [...openF, { label: "Copy link", dis: !one, fn: () => copyLink(selIds()[0]) }, { label: "Download", dis: !any, fn: downloadSel }, { label: "Save selected as ZIP", dis: !any, fn: zipSel }, { label: "Export this list (CSV)", fn: exportList }, { sep: 1 }, { label: "Select all   (Ctrl+A)", fn: selectAll }];
   if (S.view === "bin") return [{ label: "Restore", dis: !any, fn: restoreSel }, { label: "Delete forever", dis: !any, fn: () => deleteSel(true) }, isAdmin() ? { sep: 1 } : null, isAdmin() ? { label: "Empty the Recycle bin", fn: emptyBin } : null];
-  return [{ label: "Details, status, tags...", dis: !one, fn: editDetails }, { label: "Rename   (F2)", dis: !one, fn: renameDoc }, { label: "Edit selected (status, tags)...", dis: !any, fn: bulkEdit }, { label: "Move to folder...", dis: !any, fn: moveDocs }, { label: "Copy link", dis: !one, fn: () => copyLink(selIds()[0]) }, { label: "New version of this document...", dis: !one, fn: newVersion },
+  return [...openF, { label: "Details, status, tags...", dis: !one, fn: editDetails }, { label: "Rename   (F2)", dis: !one, fn: renameDoc }, { label: "Edit selected (status, tags)...", dis: !any, fn: bulkEdit }, { label: "Move to folder...", dis: !any, fn: moveDocs }, { label: "Copy link", dis: !one, fn: () => copyLink(selIds()[0]) }, { label: "New version of this document...", dis: !one, fn: newVersion },
     { label: "Version history...", dis: !one, fn: versionHistory }, { sep: 1 }, { label: "Download", dis: !any, fn: downloadSel }, { label: "Save selected as ZIP", dis: !any, fn: zipSel }, { label: "Export this list (CSV)", fn: exportList },
     { label: "Select all   (Ctrl+A)", fn: selectAll }, { sep: 1 }, { label: "Move to Recycle bin   (Del)", dis: !any, fn: () => deleteSel(false) }];
 }
@@ -360,7 +371,7 @@ function renderPreview() {
   const d = ds[0], img = h("img", { src: `/api/docs/${d.id}/thumb.png?w=260`, alt: "", onerror: e => { e.target.replaceWith(fileIcon(d.type, 72)); } });
   const dl = h("dl", {}, ...[["Size", fmtSize(d.size)], d.status ? ["Status", d.status] : null, d.review ? ["Review date", d.review] : null, ["Folder", d.cat], ["Version", d.ver], ["Added by", d.who], ["Added", fmtDate(d.created)], d.tags ? ["Tags", d.tags] : null].filter(Boolean).flatMap(([a, b]) => [h("dt", {}, a), h("dd", {}, String(b))]));
   add(L.preview, h("div", { class: "thumb" }, img), h("h4", {}, d.title), h("span", { class: "badge", style: { "--c": typeColor(d.type) } }, d.type_label.toUpperCase()), dl, d.descr ? h("p", { class: "muted small" }, d.descr) : null,
-    h("div", { class: "row" }, S.view === "bin" ? null : h("button", { class: "btn navy", onclick: () => openDoc(d.id) }, "Open"), h("button", { class: "btn", onclick: () => download(`/files/${d.id}/download`) }, "Download")));
+    h("div", { class: "row", style: { flexWrap: "wrap" } }, S.view === "bin" ? null : h("button", { class: "btn navy", onclick: () => openDoc(d.id) }, "Open"), S.view !== "bin" && on("ui_openfile") ? h("button", { class: "btn", title: openFileTip(d), onclick: () => openFile(d) }, svgIcon("open", 16), "Open file") : null, h("button", { class: "btn", onclick: () => download(`/files/${d.id}/download`) }, "Download")));
 }
 
 /* ---------- actions on documents ---------- */

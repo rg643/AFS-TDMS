@@ -69,6 +69,69 @@ def upload_to_sharepoint(path, folder_path):
     except ValueError:
         return {}
 
+def sp_limit_bytes():
+    """largest file we try to send to SharePoint (0 = no limit)"""
+    try:
+        return int(float(feat("sp_max_mb") or 0) * 1024 * 1024)
+    except (ValueError, TypeError):
+        return 0
+
+
+def sp_link_from(res):
+    """if the flow answers with a link to the new SharePoint file, keep it"""
+    if not isinstance(res, dict):
+        return None
+    keys = ("weburl", "web_url", "link", "url", "itemurl", "fileurl", "sharepointurl", "filelink", "sharepointlink")
+
+    def look(d):
+        for k, v in d.items():
+            if str(k).lower() in keys and isinstance(v, str) and re.match(r"^https?://\S+$", v.strip()):
+                return v.strip()
+        return None
+    hit = look(res)
+    if hit:
+        return hit
+    for v in res.values():
+        if isinstance(v, dict) and look(v):
+            return look(v)
+    return None
+
+
+def sp_root():
+    """(https://tenant.sharepoint.com, /sites/Team/Shared Documents/Folder) from the address the admin pasted"""
+    from urllib.parse import parse_qs, unquote, urlsplit
+    base = feat("sp_base_url").strip()
+    if not base:
+        return None
+    u = urlsplit(base if "://" in base else "https://" + base)
+    path, qs = u.path, parse_qs(u.query)
+    if qs.get("id"):                                  # address copied from the SharePoint folder view (.../Forms/AllItems.aspx?id=...)
+        path = qs["id"][0]
+    path = re.sub(r"/Forms/[^/]+\.aspx$", "", unquote(path).rstrip("/"), flags=re.I)
+    return f"{u.scheme}://{u.netloc}", path
+
+
+def sp_build(r, force=False):
+    """link to the SharePoint copy of a document (the file is saved there as  <address>/<folder path>/<file name>)"""
+    from urllib.parse import quote
+    root = sp_root()
+    if not root or (not force and (r["sp_state"] or "") != "ok"):
+        return ""
+    origin, base_path = root
+    folder = Path(r["stored"]).parent.as_posix()
+    segs = [*([x for x in base_path.split("/") if x]), *([] if folder in (".", "") else folder.split("/")), r["filename"]]
+    url = origin + "/" + "/".join(quote(x, safe="") for x in segs)
+    if feat("sp_office_web") == "1" and Path(r["filename"]).suffix.lower() in OFFICE_WEB:
+        url += "?web=1"                               # Word / Excel / PowerPoint open in the browser
+    return url
+
+
+def source_url(r):
+    if r["sp_url"] and re.match(r"^https?://\S+$", r["sp_url"]):
+        return r["sp_url"]
+    return sp_build(r)
+
+
 _FAILS, _FLOCK = {}, threading.Lock()
 _OFFICE_LOCK = threading.Lock()
 
@@ -143,9 +206,11 @@ ROLES = ("user", "viewer", "admin")
 FEATURES = {"notif_enabled": "1", "notif_popup": "1", "notif_docs": "1", "notif_folders": "1", "notif_versions": "1", "notif_own": "0", "notif_role_admin": "1", "notif_role_user": "1", "notif_role_viewer": "1", "notif_retention": "30",
             "ud_enabled": "1", "ud_newfolder": "1", "ud_version": "1", "ud_desc": "1", "ud_tags": "1", "ud_status": "1", "ud_review": "0", "ud_comment": "1", "ud_req_desc": "0", "ud_req_version": "0", "ud_default_version": "1.0",
             "name_format": "title", "name_acronyms": "PLC,HMI,SOP,ICD,IO,FAT,SAT,AMR,AGV,RGV,ASRS,WMS,WCS,SCADA,VFD,BOM,ISO,PDF,CAD",
-            "log_ip": "1", "log_device": "1", "log_access": "1", "log_retention": "0"}
-NUMERIC_FEATURES = {"notif_retention", "log_retention"}
-TEXT_FEATURES = {"ud_default_version", "name_format", "name_acronyms"}
+            "log_ip": "1", "log_device": "1", "log_access": "1", "log_retention": "0",
+            "ui_openfile": "1", "sp_base_url": "", "sp_office_web": "1", "sp_max_mb": "90"}
+NUMERIC_FEATURES = {"notif_retention", "log_retention", "sp_max_mb"}
+TEXT_FEATURES = {"ud_default_version", "name_format", "name_acronyms", "sp_base_url"}
+OFFICE_WEB = {".doc", ".docx", ".docm", ".dot", ".dotx", ".xls", ".xlsx", ".xlsm", ".xlsb", ".ppt", ".pptx", ".pps", ".ppsx", ".vsd", ".vsdx"}
 
 
 def feat(k):
@@ -186,6 +251,8 @@ def dd(r, u):
     d = core.doc_dict(r, u["id"], is_admin(u))
     if is_viewer(u):
         d["can_edit"] = False
+    d["source_url"] = source_url(r) if on("ui_openfile") else ""
+    d["inline_ok"] = Path(r["filename"]).suffix.lower() in INLINE_OK
     return d
 
 
@@ -1599,6 +1666,10 @@ def create_app():
                         raise ApiError("Type the days as a whole number (0 = keep forever).")
                 elif k == "name_format" and v not in ("title", "upper", "lower", "sentence", "none"):
                     raise ApiError("Unknown file name style.")
+                elif k == "sp_base_url":
+                    v = v.strip()
+                    if v and not re.match(r"^https?://\S+( \S+)*$", v):
+                        raise ApiError("Type the full SharePoint address, starting with https://")
                 elif k == "name_acronyms":
                     v = ",".join(a.strip().upper() for a in v.split(",") if a.strip())[:400]
                 elif k == "ud_default_version":
@@ -1725,6 +1796,57 @@ def create_app():
         resp = send_file(tmp.name, mimetype="application/octet-stream", as_attachment=True, download_name=f"tdms_backup_{dt.date.today():%Y%m%d}.db")
         resp.call_on_close(lambda: Path(tmp.name).unlink(missing_ok=True))
         return resp
+
+    SYNC = {"running": False, "stop": False, "total": 0, "done": 0, "ok": 0, "failed": 0, "skipped": 0, "current": "", "started": ""}
+
+    def sync_worker(retry):
+        states = "(sp_state is null or sp_state='failed' or sp_state='toolarge')" if retry else "(sp_state is null)"
+        rows = core.q(f"select id, stored, filename from docs where deleted=0 and {states} order by id")
+        SYNC.update(running=True, stop=False, total=len(rows), done=0, ok=0, failed=0, skipped=0, current="", started=core.now_s())
+        for r in rows:
+            if SYNC["stop"]:
+                break
+            with core._SP_LOCK:
+                p = core.FILES / r["stored"]
+                SYNC["current"] = r["filename"]
+                try:
+                    limit = sp_limit_bytes()
+                    if not p.exists():
+                        core.sp_mark(r["id"], "failed"); SYNC["failed"] += 1
+                    elif limit and p.stat().st_size > limit:
+                        core.sp_mark(r["id"], "toolarge"); SYNC["skipped"] += 1
+                    else:
+                        res = upload_to_sharepoint(p, Path(r["stored"]).parent.as_posix())
+                        core.sp_mark(r["id"], "ok", sp_link_from(res)); SYNC["ok"] += 1
+                except Exception as e:
+                    core.sp_mark(r["id"], "failed"); SYNC["failed"] += 1
+                    core.log("system", "SharePoint upload failed", f"{r['filename']}: {e}"[:300], ref=r["id"])
+            SYNC["done"] += 1
+        SYNC.update(running=False, current="")
+
+    @app.get("/api/admin/sharepoint")
+    @api(admin=True)
+    def admin_sharepoint(u):
+        counts = {(r["s"] or "none"): r["c"] for r in core.q("select sp_state s, count(*) c from docs where deleted=0 group by sp_state")}
+        sample = core.q("select * from docs where deleted=0 order by (sp_state='ok') desc, id limit 1")
+        return jsonify({"configured": bool(sp_root()), "counts": {k: counts.get(k, 0) for k in ("ok", "failed", "toolarge", "none")}, "sync": dict(SYNC), "limit_mb": sp_limit_bytes() // 1048576,
+                        "example": sp_build(sample[0], force=True) if sample and sp_root() else ""})
+
+    @app.post("/api/admin/sharepoint/sync")
+    @api(admin=True)
+    def admin_sharepoint_sync(u):
+        if SYNC["running"]:
+            raise ApiError("A transfer is already running.")
+        threading.Thread(target=sync_worker, args=(bool(body().get("retry")),), daemon=True).start()
+        time.sleep(0.15)
+        core.log(u["username"], "SharePoint transfer started (web)")
+        return jsonify({"ok": True})
+
+    @app.post("/api/admin/sharepoint/stop")
+    @api(admin=True)
+    def admin_sharepoint_stop(u):
+        SYNC["stop"] = True
+        return jsonify({"ok": True})
 
     @app.get("/api/admin/duplicates")
     @api(admin=True)

@@ -28,7 +28,7 @@ async function renderViewer(root, id) {
   const bar = h("div", { class: "vbar" }, h("h2", {}, doc.title), h("span", { class: "badge", style: { "--c": typeColor(doc.type) } }, doc.type_label), statusBadge(doc.status), h("span", { class: "spacer" }));
   const favBtn = h("button", { class: "btn", onclick: async () => { try { await post("/api/docs/fav", { ids: [id], on: !doc.fav }); doc.fav = !doc.fav; favBtn.textContent = doc.fav ? "\u2605 Favorite" : "\u2606 Favorite"; } catch (e) { toastErr(e); } } }, doc.fav ? "\u2605 Favorite" : "\u2606 Favorite");
   const side = commentsPanel(id), cBtn = iconBtn("comment", "Comments", () => side.toggle()); side.onCount = n => { cBtn.lastChild.textContent = n ? `Comments (${n})` : "Comments"; };
-  add(bar, iconBtn("copy", "Copy link", () => copyLink(id)), cBtn, r.kind === "pdf" ? h("a", { class: "btn", href: `/files/${id}/inline`, target: "_blank", rel: "noopener" }, "Open in new tab") : "", favBtn, h("button", { class: "btn", onclick: () => download(`/files/${id}/download`) }, "Download"), h("button", { class: "btn ghost", onclick: () => closeTab(id) }, "Close"));
+  add(bar, on("ui_openfile") ? iconBtn("open", "Open file", () => openFile(doc), "navy", false, openFileTip(doc)) : null, iconBtn("copy", "Copy link", () => copyLink(id)), cBtn, favBtn, h("button", { class: "btn", onclick: () => download(`/files/${id}/download`) }, "Download"), h("button", { class: "btn ghost", onclick: () => closeTab(id) }, "Close"));
   const exactable = [".docx", ".xlsx", ".xlsm", ".pptx"].includes(r.ext) && S.exactOk;
   if (exactable) {
     const eb = h("button", { class: "btn navy" }, "Exact view (PDF)"); let exact = false;
@@ -394,6 +394,11 @@ const FEATURE_GROUPS = [
     ["ud_review", "switch", "Review date field"], ["ud_comment", "switch", "Comment field", "The first comment on the document."], ["ud_default_version", "text", "Starting version text", "For example 1.0"],
     ["name_format", "select", "File name style", "Applied to every uploaded file name.", [["title", "Title Case - Wiring Manual V1"], ["upper", "UPPER CASE"], ["lower", "lower case"], ["sentence", "Sentence case"], ["none", "Keep as typed"]]],
     ["name_acronyms", "text", "Words that stay in capitals", "Separate with commas, like PLC, SOP, HMI."]] },
+  { title: "Open file / SharePoint", sub: "The Open file button opens the document in another browser tab", icon: "open", items: [
+    ["ui_openfile", "switch", "Show the Open file button", "In the top right corner of every document."],
+    ["sp_base_url", "text", "SharePoint address of your library or folder", "Open the SharePoint folder where the files are saved in your browser and paste its address here. TDMS looks for each file as  <address> / <folder> / <file name>.", { wide: true }],
+    ["sp_office_web", "switch", "Open Word, Excel and PowerPoint in the browser", "Office online instead of downloading the file."],
+    ["sp_max_mb", "number", "Do not send files bigger than (MB)", "Power Automate takes about 100 MB. 0 = no limit."]] },
   { title: "Audit trail", sub: "What is recorded about who does what", icon: "shield", items: [
     ["log_ip", "switch", "Record the IP address", "Shown on the Activity page."], ["log_device", "switch", "Record the device and browser"], ["log_access", "switch", "Record who opens and downloads documents"],
     ["log_retention", "number", "Keep the log for (days)", "0 = keep forever."]] }
@@ -406,13 +411,36 @@ function featureCards(s) {
       let ctl;
       if (type === "switch") { const c = h("input", { type: "checkbox", checked: s[k] === "1" }); ctl = h("label", { class: "tg" }, c, h("span", { class: "tgs" })); get[k] = () => c.checked ? "1" : "0"; els[k] = c; }
       else if (type === "select") { const sel = select(opts, s[k]); sel.style.width = "210px"; get[k] = () => sel.value; ctl = sel; }
-      else { const i = h("input", { class: "inp", value: s[k] ?? "", style: { width: type === "number" ? "100px" : "210px" } }); get[k] = () => i.value; ctl = i; }
-      rows.push(h("div", { class: "frow" }, h("div", { class: "grow" }, h("div", {}, label), help ? h("div", { class: "muted small" }, help) : null), ctl));
+      else { const i = h("input", { class: "inp", value: s[k] ?? "", style: { width: opts && opts.wide ? "100%" : type === "number" ? "100px" : "210px" } }); get[k] = () => i.value; ctl = i; }
+      rows.push(h("div", { class: "frow" + (opts && opts.wide ? " wide" : "") }, h("div", { class: "grow" }, h("div", {}, label), help ? h("div", { class: "muted small" }, help) : null), ctl));
     });
     const dim = () => { const m = g.master && els[g.master]; rows.forEach((r, i) => { if (g.items[i][0] !== g.master) r.classList.toggle("dim", !!m && !m.checked); }); };
     if (g.master) els[g.master].addEventListener("change", dim);
     dim();
     return h("div", { class: "card" }, h("div", { class: "row", style: { marginBottom: "8px", alignItems: "flex-start" } }, h("span", { class: "fico" }, svgIcon(g.icon, 20)), h("div", {}, h("h3", { style: { margin: 0 } }, g.title), h("div", { class: "muted small" }, g.sub))), ...rows);
   });
+  cards.splice(3, 0, sharePointCard());
   return { cards, collect: () => Object.fromEntries(Object.entries(get).map(([k, f]) => [k, f()])) };
+}
+/* SharePoint: how many documents have a copy there, send the missing ones, example link */
+function sharePointCard() {
+  const box = h("div", {}), timer = { t: null };
+  const stat = (n, label, color) => h("div", { class: "spstat", style: { "--c": color } }, h("b", {}, String(n)), h("span", {}, label));
+  async function load() {
+    let r; try { r = await api("/api/admin/sharepoint"); } catch (e) { return; }
+    if (!box.isConnected && timer.t) { clearInterval(timer.t); return; }
+    clear(box);
+    const c = r.counts, run = r.sync.running, pct = r.sync.total ? Math.round(100 * r.sync.done / r.sync.total) : 0;
+    add(box, h("div", { class: "spstats" }, stat(c.ok, "on SharePoint", "#1D8348"), stat(c.none, "not sent yet", "#F28C1E"), stat(c.failed, "failed", "#D32F2F"), stat(c.toolarge, "too big", "#607D8B")),
+      run ? h("div", { style: { margin: "10px 0" } }, h("div", { class: "prog" }, h("i", { style: { width: pct + "%" } })), h("div", { class: "muted small", style: { marginTop: "4px" } }, `Sending ${r.sync.done} of ${r.sync.total}   \u00B7   ${r.sync.current || ""}`)) :
+        h("div", { class: "row", style: { margin: "10px 0", flexWrap: "wrap" } }, iconBtn("upload", "Send documents not on SharePoint yet", async () => { try { await post("/api/admin/sharepoint/sync", {}); toast("Sending started. You can leave this page.", "ok"); load(); startTimer(); } catch (e) { toastErr(e); } }, "", c.none === 0),
+          iconBtn("refresh", "Retry the failed ones", async () => { try { await post("/api/admin/sharepoint/sync", { retry: true }); toast("Retrying.", "ok"); load(); startTimer(); } catch (e) { toastErr(e); } }, "", c.failed + c.toolarge === 0)),
+      run ? h("button", { class: "btn dangerline", onclick: async () => { await post("/api/admin/sharepoint/stop"); toast("Stopping after the current file."); } }, "Stop") : null,
+      !r.configured ? h("div", { class: "muted small" }, "Type the SharePoint address above and press Save settings, then the Open file button opens the SharePoint copy.") :
+        h("div", { class: "muted small" }, "Example link (check that it opens the right file):", h("div", { class: "url", style: { wordBreak: "break-all" } }, r.example || "-"), r.example ? h("div", {}, h("a", { href: r.example, target: "_blank", rel: "noopener noreferrer" }, "Open the example")) : null),
+      r.sync.skipped || r.sync.failed ? h("div", { class: "muted small", style: { marginTop: "6px" } }, `Last transfer: ${r.sync.ok} sent, ${r.sync.failed} failed, ${r.sync.skipped} too big.`) : null);
+  }
+  function startTimer() { clearInterval(timer.t); timer.t = setInterval(load, 2000); }
+  load(); startTimer();
+  return h("div", { class: "card" }, h("div", { class: "row", style: { marginBottom: "8px", alignItems: "flex-start" } }, h("span", { class: "fico" }, svgIcon("upload", 20)), h("div", {}, h("h3", { style: { margin: 0 } }, "SharePoint copies"), h("div", { class: "muted small" }, "Every document is copied to SharePoint when it is added or approved"))), box);
 }
